@@ -1,12 +1,16 @@
 # TC: TornadoVM Compiler Reference
 
-**Version 0.3, 2026-10-10.** Describes `compiler/main` at commit `3c0e33d76` of
-`mikepapadim/tornadovm-compiler`. **Normative:** sections 2 to 10. **Informative:** section 1, section 11 and the appendices.
+**Version 0.4, 2026-12-19.** Sections 4.1, 10 and 12 and Appendix B describe TornadoVM `develop` at
+`c75eee9e38` (2026-12-18), together with the open pull requests #1452 to #1464 where a sentence says so.
+Other sections still describe `compiler/main` at commit `3c0e33d76` of `mikepapadim/tornadovm-compiler` (v0.3,
+2026-10-10). **Normative:** sections 2 to 10 and 12.1 to 12.4. **Informative:** section 1, section 11, the rest
+of section 12 and the appendices. Figures for section 12:
+[mikepapadim/tornadovm-tc-verification](https://github.com/mikepapadim/tornadovm-tc-verification).
 
 ## Abstract
 
 TC is the Graal-free compiler for TornadoVM. It translates Java bytecode of TornadoVM tasks into GPU
-source code: CUDA C++ today, with OpenCL C and Metal Shading Language planned. This document is the
+source code: CUDA C++, OpenCL C, Metal Shading Language and HIP. This document is the
 reference for:
 
 - **TC-SSA**, the typed SSA intermediate representation.
@@ -139,15 +143,42 @@ arguments as one parallel copy (§8.11).
 
 ### 4.1 Semantics are Java's
 
-TC-SSA has no undefined behaviour and no poison value:
+An operation computes what the JVM computes for the bytecode it came from (JLS SE 21 §4.2, §5.1, §15).
+TC-SSA has no poison value. The few operations that are **undefined** are those where Java would throw,
+because a kernel cannot throw: a program that reaches one has no meaning, and the reference interpreter
+(§12.3) reports it as a trap.
 
-- Integer arithmetic wraps.
-- `div` and `rem` truncate toward zero, and `MIN / -1 == MIN`.
-- Shift counts are masked to the width (`& 31`, `& 63`).
-- Float-to-integer conversion saturates, with NaN giving 0.
+**Integers.**
+
+- `add`, `sub`, `mul` and `neg` wrap at the type's width. An instruction marked `nsw` is a promise of the
+  pass that added it that no signed overflow occurs; it is printed as a plain signed operator.
+- `div` and `rem` truncate toward zero, and `MIN / -1 == MIN`, `MIN % -1 == 0`.
+- A zero divisor is **undefined** (Java throws `ArithmeticException`). The canonicalizer does not fold it.
+- Shift counts are masked to the width (`& 31`, `& 63`); `ushr` shifts in zeros.
+- `trunc`, `sext` and `zext` are Java's narrowing and widening (`char` zero-extends).
+
+**Floating point.** IEEE 754 binary16/32/64, round to nearest even.
+
+- `fdiv` and `sqrt` are correctly rounded. `frem` is C's `fmod` (Java's `%`), not IEEE remainder.
+- A NaN keeps its payload through `const`, `bitcast`, loads, stores and `select`. The payload of a NaN that
+  arithmetic produces is unspecified: two NaNs compare as equal results.
+- `f2i.sat` saturates, and NaN gives 0 (JLS §5.1.3).
 - `min` and `max` follow `Math.min` and `Math.max`, including NaN and −0.0.
+- Whether an `fadd` of an `fmul` may be contracted into an FMA is a property of the compilation (§12.6), not
+  of the instruction. The `contract` attribute is informative.
+- `f16` arithmetic rounds as `Float.floatToFloat16(op(Float.float16ToFloat(a), Float.float16ToFloat(b)))`.
 
-Division by zero is not folded: Java throws there, and a kernel cannot.
+**Memory.**
+
+- An access outside an allocation is **undefined** (Java throws `ArrayIndexOutOfBoundsException`).
+- A private `alloca` is zero-filled each time it executes (Java's `new T[n]`). Shared memory starts undefined.
+- Kernel parameters may refer to the same memory, as Java arrays may. Only the parameters a function's
+  `noalias` attribute names are assumed not to overlap; the runtime sets it only after checking at launch
+  that their memory is disjoint.
+- Atomics are relaxed. Compare-and-swap is strong (it fails only when the value differs).
+
+Kernels never see `null`, exceptions, monitors or object allocation: the frontend refuses them (§10), and the
+runtime then runs the task on the host, with Java's semantics.
 
 ### 4.2 Address spaces
 
@@ -640,18 +671,114 @@ a hint. Codes are never reused:
 | `TC-E4xxx` | target |
 | `TC-E9xxx` | internal |
 
-Each code belongs to one **category**, which decides the exception the runtime raises when fallback
-to Graal is off:
+A code whose prefix is `TC-W` is a **warning**: it is reported and the compilation goes on. The only
+warning today is `TC-W4020` (§12.4), which `-Dtornado.tc.divergence=error` turns into `TC-E4020`.
 
-| Category | Meaning | Exception (fallback off) |
+Each code belongs to one **category**, which decides how the runtime reacts (Graal is no longer part of
+TornadoVM, so there is no compiler fallback):
+
+| Category | Meaning | Runtime |
 |---|---|---|
-| `INVALID_KERNEL` | the kernel cannot run on a GPU as written | `TornadoBailoutRuntimeException`; for E1002, E1004 and E2108, `TornadoInternalError`, as Graal throws |
-| `UNSUPPORTED` | runnable, but not compiled by TC yet | `TornadoBailoutRuntimeException` |
-| `BAILOUT` | TC gives up on this pattern | `TornadoBailoutRuntimeException` |
-| `INTERNAL` | a TC bug | `TornadoInternalError` "please report"; with fallback on, always reported on stderr |
+| `INVALID_KERNEL` | the kernel cannot run on a GPU as written | `TornadoBailoutRuntimeException`, so the task runs on the host |
+| `UNSUPPORTED` | runnable, but not compiled by TC yet | `TornadoBailoutRuntimeException`, so the task runs on the host |
+| `BAILOUT` | TC gives up on this pattern | `TornadoBailoutRuntimeException`, so the task runs on the host |
+| `INTERNAL` | a TC bug | `TornadoInternalError` "please report" |
 
-The registry (`ErrorCodes`) holds 49 codes. A unit test (`everyCodeIsRegistered`) fails if a code used in the sources has no
-an entry.
+The registry (`ErrorCodes`) holds 85 codes: 84 errors and 1 warning (20 `INVALID_KERNEL`, 25 `UNSUPPORTED`, 6
+`BAILOUT`, 34 `INTERNAL`). `ErrorCodesTest` fails if a code used in the sources has no entry or a user-facing
+code has no hint. `TC-E4014` (local memory limit) was removed in TC-11, and `TC-E3206` in #1464; their numbers
+are not reused.
+
+#### 10.1 Code catalogue
+
+| Code | Category | Hint |
+|---|---|---|
+| `TC-E1001` | INVALID_KERNEL | kernels cannot catch exceptions; check inputs on the host before the launch |
+| `TC-E1002` | INVALID_KERNEL | kernels cannot allocate objects, use null, strings or arrays of references; pass data in arrays or TornadoVM types |
+| `TC-E1003` | UNSUPPORTED | this call or field is not compiled by TC yet |
+| `TC-E1004` | INVALID_KERNEL | the size of a kernel-local array must be a constant or a task argument |
+| `TC-E1006` | INTERNAL | the frontend lost track of a local variable |
+| `TC-E1007` | INVALID_KERNEL | the class of a called method is not on the class path of the task |
+| `TC-E1008` | INTERNAL | a class file could not be read |
+| `TC-E1009` | INVALID_KERNEL | kernels cannot recurse; rewrite the recursion as a loop |
+| `TC-E1010` | INVALID_KERNEL | vector lanes and tensor-core accumulator elements are registers: index them with a constant |
+| `TC-E1011` | BAILOUT | kernels cannot allocate objects; create them on the host and pass them as task arguments |
+| `TC-E1012` | UNSUPPORTED | a helper method that changes a vector argument (setX, set) is not compiled by TC yet; return the changed vector |
+| `TC-E1013` | INVALID_KERNEL | Debug.printf and KernelContext.launch read their operands at compile time: a constant format, a DeviceKernel from a static final field, a constant launch mode and the arguments written in the call |
+| `TC-E1014` | INVALID_KERNEL | shared memory belongs to the launching work-group; pass a global array to the child kernel |
+| `TC-E1015` | INVALID_KERNEL | loadLocalFloat4 reads a local array: allocate the tile with KernelContext.allocateFloatLocalArray |
+| `TC-E1016` | INVALID_KERNEL | pass the MMAShape the MMA method computes (MMAShape.M16N8K8 for mmaTF32) |
+| `TC-E1017` | INVALID_KERNEL | give mmaLoadBPairSwizzled a tileN that is a power of two of at least 64 (rows of at least 128 bytes) |
+| `TC-E2001` | INTERNAL |  |
+| `TC-E2002` | INTERNAL |  |
+| `TC-E2003` | INTERNAL |  |
+| `TC-E2004` | INTERNAL |  |
+| `TC-E2005` | INTERNAL |  |
+| `TC-E2006` | INTERNAL |  |
+| `TC-E2007` | INTERNAL |  |
+| `TC-E2101` | INTERNAL |  |
+| `TC-E2102` | INTERNAL |  |
+| `TC-E2103` | INTERNAL |  |
+| `TC-E2104` | INTERNAL |  |
+| `TC-E2105` | INTERNAL |  |
+| `TC-E2106` | INTERNAL |  |
+| `TC-E2107` | INTERNAL |  |
+| `TC-E2108` | INTERNAL |  |
+| `TC-E2109` | INTERNAL |  |
+| `TC-E2110` | INTERNAL |  |
+| `TC-E2111` | INTERNAL |  |
+| `TC-E2112` | INTERNAL |  |
+| `TC-E2113` | INVALID_KERNEL | shared (local) memory can only be allocated in the kernel itself, not in a called method |
+| `TC-E2114` | INTERNAL |  |
+| `TC-E2115` | INTERNAL |  |
+| `TC-E2116` | INTERNAL |  |
+| `TC-E2117` | INTERNAL |  |
+| `TC-E2118` | INTERNAL |  |
+| `TC-E2119` | INVALID_KERNEL | a kernel-local array needs at least one element |
+| `TC-E2120` | INTERNAL |  |
+| `TC-E2121` | INTERNAL |  |
+| `TC-E3001` | BAILOUT | the loops of this kernel jump into each other (irreducible control flow); restructure the loops |
+| `TC-E3002` | INTERNAL |  |
+| `TC-E3101` | UNSUPPORTED | this object argument cannot be described to TC (its class is not the declared one, or it overrides methods) |
+| `TC-E3102` | UNSUPPORTED | this field of an object argument cannot be accessed on the device yet |
+| `TC-E3103` | BAILOUT | the bounds of @Parallel loops must be known when the task is compiled: constants, task arguments or array sizes |
+| `TC-E3104` | UNSUPPORTED | getSize() in a device function on an array whose length it is not given: pass the length as a parameter instead |
+| `TC-E3201` | BAILOUT | a @Parallel loop must count i = start; i < end; i += step with a step that does not change in the loop |
+| `TC-E3202` | BAILOUT | at most three @Parallel loops can be nested (x, y, z) |
+| `TC-E3204` | BAILOUT | a @Reduce reduction must be out[k] = out[k] op value (op: + * min max), one per @Parallel loop, on every iteration |
+| `TC-E3205` | INVALID_KERNEL | an AtomicInteger must be created in the kernel with a constant initial value, or passed as an argument |
+| `TC-E3206` | UNSUPPORTED | batched execution (withBatch) is not compiled by TC yet |
+| `TC-E3207` | UNSUPPORTED | atomic counters in a kernel launched from the device (KernelContext.launch) are not compiled by TC yet |
+| `TC-E3208` | UNSUPPORTED | give the overloads launched from the device different names: each becomes one entry point named after its method |
+| `TC-E3209` | UNSUPPORTED | the launch domain is wider than the runtime's int domains; split the work into several launches |
+| `TC-E3301` | INTERNAL |  |
+| `TC-E3401` | INVALID_KERNEL | a tile shape, axis or element type must be a compile-time constant (a literal or a static final); shapes must be powers of two |
+| `TC-E3402` | INVALID_KERNEL | the tile operands do not fit together (rank, broadcast or element type); see the TileContext documentation |
+| `TC-E3403` | UNSUPPORTED | this TileContext operation is not compiled by TC yet |
+| `TC-E3501` | INVALID_KERNEL | a device function takes primitive parameters and returns a primitive (boolean, byte, char, short, int, long, float, double) |
+| `TC-E3502` | INVALID_KERNEL | a device function computes one row from its arguments: no thread indices, KernelContext, @Parallel loops, barriers, atomics, shared or local memory, device launches, tiles or printf |
+| `TC-E3503` | UNSUPPORTED | this helper or type cannot be emitted inside a single device function yet |
+| `TC-E3504` | UNSUPPORTED | device-function output is emitted as CUDA C++ only: use --target cuda |
+| `TC-E3505` | UNSUPPORTED | a null-aware device function uses boxed values (Integer, Long, Double, ...) only through valueOf, the xxxValue() getters, comparisons with null and null itself; a null whose type cannot be told needs the class compiled with -g |
+| `TC-E3506` | UNSUPPORTED | only ArithmeticException (Math.*Exact overflow, integer division by zero) becomes a device function's error code, and only with --errors (TcOptions.withDeviceFunctionErrors) |
+| `TC-E4001` | UNSUPPORTED | this type or operation has no CUDA spelling in TC yet |
+| `TC-E4002` | UNSUPPORTED | this intrinsic has no CUDA spelling in TC yet |
+| `TC-E4010` | UNSUPPORTED | CUDA Tile needs compute capability 8.0 or higher (Ampere and newer); rewrite the task with KernelContext for the SIMT path |
+| `TC-E4011` | UNSUPPORTED | fp8 tiles need compute capability 9.0 (Hopper) or newer; use F16 or BF16 operands on this device |
+| `TC-E4012` | UNSUPPORTED | the device has no double precision: use float |
+| `TC-E4013` | UNSUPPORTED | the device has no half precision: use float |
+| `TC-E4015` | UNSUPPORTED | warp operations need 32-lane warps on this backend |
+| `TC-E4016` | UNSUPPORTED | launch the child kernel from the host (a TaskGraph) on this device |
+| `TC-E4017` | UNSUPPORTED | tensor cores (mma.sync) and cp.async need an Ampere (sm_80) or newer GPU; use the scalar path on this device |
+| `TC-E4018` | UNSUPPORTED | FP8 MMA needs an Ada (sm_89) or newer GPU and CUDA 12.4+; use F16 or BF16 MMA on this device |
+| `TC-E4019` | UNSUPPORTED | synchronise the threads with KernelContext.localBarrier() instead of waiting on a local-memory flag |
+| `TC-E4020` | INVALID_KERNEL | every thread of a work-group must reach a barrier, and every lane of a warp a warp operation: move it out of the thread-dependent branch (-Dtornado.tc.divergence=warn reports it without refusing the kernel) |
+| `TC-E9001` | INTERNAL | a pass produced invalid IR |
+| `TC-E9002` | INTERNAL |  |
+| `TC-E9003` | INTERNAL |  |
+| `TC-E9004` | INTERNAL | a pass changed what the kernel computes (found by interpreting it before and after) |
+| `TC-W4020` | INVALID_KERNEL | every thread of a work-group must reach a barrier, and every lane of a warp a warp operation: move it out of the thread-dependent branch, or ignore this if the condition is the same for all of them |
+
 
 ---
 
@@ -723,6 +850,138 @@ These are TC's own design decisions, without a single source:
 
 ---
 
+## 12. Verification and conformance
+
+This section says how a compiled kernel is checked: what runs on every compilation, what runs in tests, and
+what is not checked. 12.1 to 12.4 are normative; the rest is informative and records measured results.
+
+### 12.1 Verifier invariants
+
+The verifier (`tc-ir/Verifier`) **must** accept the IR before ABI lowering (stage `PRE_ABI`) and before
+structuring (stage `POST_ABI`); every JIT compilation runs it at both points (`tornado.tc.verify=end`, the
+default). With `tornado.tc.verify=each`, and always in TC's own tests and tools, it also runs after every
+pass, and a failure is `TC-E9001` naming the pass.
+
+| Code | Rule |
+|---|---|
+| E2101, E2102 | every block ends in exactly one terminator, and only at its end |
+| E2103, E2104 | a branch passes as many arguments as its target block has, of the same types |
+| E2105 | every use is dominated by its definition (unreachable blocks are exempt) |
+| E2106 to E2108 | operand count, operand types and result type match the opcode |
+| E2109 | `ret` returns the function's type |
+| E2110 | operands belong to the same function |
+| E2111 | a `void` value is never used |
+| E2112 | after ABI lowering, no Java-level construct remains (`array.*`, parameters of array type) |
+| E2113 | shared memory only in kernels |
+| E2114 | no store to `constant` memory |
+| E2115 | every intrinsic is registered |
+| E2116 | the entry block has no predecessors |
+| E2117 | a function has at least one block |
+| E2118 | attributes are registered and used in their scope |
+| E2119, E2120 | `alloca` sizes are constant and address spaces are `private` or `shared` |
+| E2121 | tile values are used as their tile type says |
+
+Callee signatures are not checked.
+
+### 12.2 Target legality
+
+Before ABI lowering, `Legality` refuses what the target cannot run (`TargetCaps`): fp64 (E4012), fp16 (E4013),
+warp operations on a SIMD width other than 32 (E4015), device launch (E4016), tensor-core MMA and `cp.async`
+below sm_80 (E4017), FP8 below sm_89 (E4018), and a local-memory wait on a 64-lane wavefront (E4019). Local
+memory size is not checked; the driver reports it.
+
+### 12.3 Reference interpreter and pass equivalence
+
+The reference interpreter (`tc-ir/interp`, `tc-ir --run`) executes TC-SSA one thread at a time with the semantics
+of §4.1. Each allocation is a separate block of memory, so an out-of-bounds access is a trap, as are a zero
+divisor and a call nested deeper than 64. Shared memory with more than one thread, barriers, atomics, warp,
+MMA, tile and fragment operations, object fields and device launches are not interpreted.
+
+A pass **must not** change what a function computes. `tc-opt --check-semantics` and `PassEquivalenceTest`
+interpret each function before and after every pass that changed it, on seeded inputs, and report `TC-E9004`
+when a result, a stored value or a trap differs (NaNs compare as a class). This covers the passes of
+`PassManager.standard`.
+
+### 12.4 Barrier and warp divergence
+
+Every thread of a work-group **must** reach each barrier, and every lane of a warp each warp-collective
+operation (`Effect.CONVERGENT` in `IntrinsicRegistry`). The divergence check computes, per value, whether it is
+the same across a work-group, the same across a warp, or neither, starting from the thread-index intrinsics,
+through data flow, block arguments at the join of a divergent branch, and values that leave a loop with a
+divergent exit. A convergent operation inside the influence region of a branch whose condition is too
+divergent (up to its immediate post-dominator) is `TC-W4020`. `-Dtornado.tc.divergence=warn|error|off`,
+default `warn`. Memory is not modelled: a value loaded from memory written by other threads counts as uniform.
+
+### 12.5 JLS conformance (measured)
+
+JavaExact probes 19 JLS edge cases, each a one-element kernel compared bit for bit with the JVM. RTX 4090
+(CUDA and OpenCL) and Intel UHD 770 (OpenCL), `develop` `c75eee9e38`, 2026-12-19:
+
+| Device | signed C arithmetic (pre-TC) | default plan | strict plan |
+|---|---|---|---|
+| CUDA RTX 4090 | 14 | 16 | 18 |
+| OpenCL RTX 4090 | 15 | 17 | 18 |
+| OpenCL UHD 770 | 12 | 14 | 15 (3 need fp64) |
+
+The integer cases match on every device in every TC mode. `mul-add-rounding` and `half-mul-add` differ only
+under the default plan (§12.6). The remaining misses are device-compiler bugs (§12.7).
+
+Without a GPU, `JvmEquivalenceTest` runs each test kernel on the JVM and through the interpreter, after the
+frontend and after the inliner and the standard passes: 471 kernels of the TornadoVM unit tests, 9,701 runs, no
+difference.
+
+### 12.6 Floating-point modes
+
+| | default | strict plan (`withStrictFloatingPoint`) | `tornado.tc.java.math` |
+|---|---|---|---|
+| multiply-add contraction | allowed (`tornado.enable.fma`) | off: CUDA `__fmul_rn`/`--fmad=false`, OpenCL `FP_CONTRACT OFF`, HIP/Metal `fp contract(off)` | off |
+| OpenCL build options | `-cl-mad-enable -cl-fast-relaxed-math` | both removed, `-cl-fp32-correctly-rounded-divide-sqrt` added | as the plan |
+| Metal | fast math | strict compile | refused |
+| `1 / sqrt(x)` to `rsqrt(x)` | yes (`tornado.enable.math.optimizations`) | no (#1460) | no (#1460) |
+| `Math.sin` and the other transcendental functions | device library | device library | FdLibm, bit-identical to `StrictMath` |
+| `StrictMath.*` called directly | FdLibm, strict for the compilation (#1463) | FdLibm | FdLibm |
+
+Rewrites TC applies in every mode, because they are exact: `x / 2^k` to `x * 2^-k` when the reciprocal is
+normal; `x + (-0.0)`, `x - 0.0`, `x * 1`, `x / 1`; narrowing a `double` operation to `float` where the double
+rounding is innocuous (Figueroa); `f16` `+ - *` in native half arithmetic. Devices that flush subnormals
+(OpenCL under fast math, Apple GPUs for `float` always) differ from Java there in every mode.
+
+### 12.7 Known deviations
+
+By design: a zero divisor, an out-of-bounds index and a failed cast are undefined in kernels (§4.1);
+`@Reduce` on floating point reassociates; atomics are relaxed; `volatile` and the Java memory model are not
+modelled.
+
+Device-compiler bugs TC spells around, and those it does not yet:
+
+| Bug | Devices | TC |
+|---|---|---|
+| `x != x` and `isnan` folded under fast math | OpenCL (allowed by the specification) | NaN tests on the bits (#1462) |
+| `fabsf(NaN) > -1` folded to true by ptxas | NVIDIA, CUDA and OpenCL | open (#1337 closed unmerged) |
+| integer `abs` feeding a rotate miscompiled | Intel OpenCL | open (#1338 closed unmerged) |
+| `max(x, -x)` turned into `abs.s32` (NVRTC 13, sm_120) | NVIDIA Blackwell | open (#1338) |
+| `x / 0.5f` fused with an add under `FP_CONTRACT OFF` | NVIDIA OpenCL | divide by a power of two as a multiply (#1341) |
+
+### 12.8 Assurance tools and their scope
+
+| Tool | Runs | Checks | Scope |
+|---|---|---|---|
+| verifier, legality | every compilation | structure, target | all IR |
+| divergence check | every compilation with a convergent operation | barrier and warp convergence | all IR |
+| lit (`tc-check`, FileCheck) | no-GPU CI | printed IR and source text; device compilers on the output when installed | 144 files |
+| `PassEquivalenceTest` | no-GPU CI | each standard pass keeps the meaning | lit and selftest IR |
+| `JvmEquivalenceTest` | no-GPU CI | frontend and optimiser against the JVM | test kernels |
+| `tornado-test` unit tests | GPU CI | end to end against Java, mostly with tolerances | about 2,400 tests per device |
+| `tornado-selftest` | manual | 20 checks, bit for bit against the JVM | per device |
+| `tornado-fuzz` | manual | random typed programs against the JVM | per device |
+| compute-sanitizer | manual | races, memory, initialisation, synchronisation | CUDA |
+| SentryWard, VerCors, TileCheck | external | races and barriers on PTX, proofs of single kernels, tile bounds | single kernels |
+
+Not checked by any tool: that the TornadoVM lowering steps, the structurizer and the source emitters keep the
+meaning of the IR; races and bounds in general; the accuracy of the device math library.
+
+---
+
 ## Appendix A. Example: one kernel through the pipeline
 
 Java (TornadoVM example `MatrixMultiplication2DV2`, 32×32 shared-memory tiles):
@@ -764,14 +1023,17 @@ by LICM. The output was verified on an RTX 4090 against the Java result (2.1 TFL
 
 | Property | Effect |
 |---|---|
-| `tornado.compiler=tc` | select TC for CUDA tasks |
-| `tornado.compiler.fallback` | compile refused kernels with Graal (default `true`) |
+| `tornado.tc.divergence=warn\|error\|off` | divergence check (§12.4); default `warn` |
+| `tornado.tc.java.math` | `StrictMath`-exact math functions (§12.6) |
+| `tornado.enable.fma` | allow multiply-add contraction (default `true`) |
+| `tornado.enable.math.optimizations` | `rsqrt` rewrite (default `true`; off under strict) |
+| `tornado.tc.signed.overflow.undefined` | print integer arithmetic as signed C (unsafe; default `false`) |
 | `tornado.printKernel` | print emitted source |
 | `tornado.tc.dump=all\|<stages>` | write IR per stage |
 | `tornado.tc.dumpDir` | where dumps and reports are written |
 | `tornado.tc.only` | dump only kernels whose name contains this text |
 | `tornado.tc.report=html` | one HTML report per kernel |
-| `tornado.tc.verify=each\|end` | verifier frequency |
+| `tornado.tc.verify=each\|end` | verifier after every pass, or once before structuring (default `end`) |
 | `tornado.tc.verbose` | one line per kernel |
 | `tornado.tc.stats` | compile and refusal counts at exit |
 | `tornado.tc.compileTimes` | per-task compile times; needs the profiler on |
