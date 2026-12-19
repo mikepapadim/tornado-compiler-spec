@@ -924,7 +924,9 @@ JavaExact probes 19 JLS edge cases, each a one-element kernel compared bit for b
 | OpenCL UHD 770 | 12 | 14 | 15 (3 need fp64) |
 
 The integer cases match on every device in every TC mode. `mul-add-rounding` and `half-mul-add` differ only
-under the default plan (§12.6). The remaining misses are device-compiler bugs (§12.7).
+under the default plan (§12.6). The remaining misses on `develop` are device-compiler bugs (§12.7). With
+#1337, #1338 and #1460 to #1464 applied, strict plans score 19 of 19 on the RTX 4090 (CUDA and OpenCL), the
+default plan 18 of 19 on OpenCL (only contraction differs), and the UHD 770 16 of 19 strict (3 cases need fp64).
 
 Without a GPU, `JvmEquivalenceTest` runs each test kernel on the JVM and through the interpreter, after the
 frontend and after the inliner and the standard passes: 471 kernels of the TornadoVM unit tests, 9,701 runs, no
@@ -957,9 +959,9 @@ Device-compiler bugs TC spells around, and those it does not yet:
 | Bug | Devices | TC |
 |---|---|---|
 | `x != x` and `isnan` folded under fast math | OpenCL (allowed by the specification) | NaN tests on the bits (#1462) |
-| `fabsf(NaN) > -1` folded to true by ptxas | NVIDIA, CUDA and OpenCL | open (#1337 closed unmerged) |
-| integer `abs` feeding a rotate miscompiled | Intel OpenCL | open (#1338 closed unmerged) |
-| `max(x, -x)` turned into `abs.s32` (NVRTC 13, sm_120) | NVIDIA Blackwell | open (#1338) |
+| `fabsf(NaN) > -1` folded to true by ptxas | NVIDIA, CUDA and OpenCL | sign-known comparisons decided in TC, NaN tests on the bits (#1337, with #1462 on OpenCL) |
+| integer `abs` feeding a rotate miscompiled | Intel OpenCL | `abs` spelled as `max(x, -x)` (#1338) |
+| `max(x, -x)` turned into `abs.s32` (NVRTC 13, sm_120) | NVIDIA Blackwell | negate in inline PTX (#1338) |
 | `x / 0.5f` fused with an add under `FP_CONTRACT OFF` | NVIDIA OpenCL | divide by a power of two as a multiply (#1341) |
 
 ### 12.8 Assurance tools and their scope
