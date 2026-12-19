@@ -922,8 +922,9 @@ JavaExact probes 19 JLS edge cases, each a one-element kernel compared bit for b
 | CUDA RTX 4090 | 14 | 16 | 18 |
 | OpenCL RTX 4090 | 15 | 17 | 18 |
 | OpenCL UHD 770 | 12 | 14 | 15 (3 need fp64) |
+| HIP Radeon AI PRO R9700 | 16 | 18 | 19 |
 
-The integer cases match on every device in every TC mode. `mul-add-rounding` and `half-mul-add` differ only
+The integer cases match on every device in every TC mode. Metal was not measured (no device); its spellings are checked by the lit tests and `mslcheck`. `mul-add-rounding` and `half-mul-add` differ only
 under the default plan (§12.6). The remaining misses on `develop` are device-compiler bugs (§12.7). With
 #1337, #1338 and #1460 to #1464 applied, strict plans score 19 of 19 on the RTX 4090 (CUDA and OpenCL), the
 default plan 18 of 19 on OpenCL (only contraction differs), and the UHD 770 16 of 19 strict (3 cases need fp64).
